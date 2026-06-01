@@ -1,8 +1,0 @@
-outputs/convert-logs/
-work/
-*.log
-*.tmp
-*.mp4
-*.ts
-*.avi
-*.mkv
