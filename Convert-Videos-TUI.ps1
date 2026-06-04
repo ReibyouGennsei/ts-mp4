@@ -33,7 +33,7 @@ function Get-VideoRemuxCandidates {
 
     return @(
         Get-ChildItem -LiteralPath $Root -Recurse -File |
-            Where-Object { $_.Extension.ToLowerInvariant() -in @('.ts', '.avi') } |
+            Where-Object { $_.Extension.ToLowerInvariant() -in @('.ts', '.avi', '.mov') } |
             Sort-Object FullName
     )
 }
@@ -46,7 +46,7 @@ function Test-RemuxCandidatesReady {
     if ($Candidates.Count -eq 0) {
         return [pscustomobject]@{
             Ready   = $false
-            Message = '还没有扫描结果。请先扫描：选择 [2] 扫描 .ts 和 .avi 文件。'
+            Message = '还没有扫描结果。请先扫描：选择 [2] 扫描 .ts、.avi 和 .mov 文件。'
         }
     }
 
@@ -549,7 +549,7 @@ function Get-CleanupCandidates {
             continue
         }
 
-        if ($record.Extension -notin @('.ts', '.avi')) {
+        if ($record.Extension -notin @('.ts', '.avi', '.mov')) {
             continue
         }
 
@@ -591,7 +591,7 @@ function Invoke-OriginalCleanup {
     }
 
     Write-Host ''
-    Write-Host "可清理的原始文件（TS/AVI）：$($candidates.Count) 个" -ForegroundColor Cyan
+    Write-Host "可清理的原始文件（TS/AVI/MOV）：$($candidates.Count) 个" -ForegroundColor Cyan
     $candidates | Select-Object -First 20 | ForEach-Object {
         Write-Host "  $($_.Source)"
     }
@@ -636,11 +636,11 @@ function Show-TuiHeader {
 
     Write-Host ''
     Write-Host '[1] 选择视频根目录'
-    Write-Host '[2] 扫描 .ts 和 .avi 文件'
+    Write-Host '[2] 扫描 .ts、.avi 和 .mov 文件'
     Write-Host '[3] 开始处理为 .mp4（先换壳；失败后用 NVIDIA HEVC 转码）'
     Write-Host '[4] 查看最近失败记录'
-    Write-Host '[5] 预览可删除的原始文件（TS/AVI）'
-    Write-Host '[6] 删除已成功换壳的原始文件（TS/AVI）'
+    Write-Host '[5] 预览可删除的原始文件（TS/AVI/MOV）'
+    Write-Host '[6] 删除已成功换壳的原始文件（TS/AVI/MOV）'
     Write-Host '[Q] 退出'
     Write-Host ''
 }
@@ -723,7 +723,7 @@ function Start-VideoRemuxTui {
             '2' {
                 Write-Host '正在递归扫描，请稍等；文件很多时可能需要一会儿……' -ForegroundColor Cyan
                 $state.Candidates = @(Get-VideoRemuxCandidates -Root $state.Root)
-                Write-Host "找到 $($state.Candidates.Count) 个 .ts/.avi 文件。" -ForegroundColor Green
+                Write-Host "找到 $($state.Candidates.Count) 个 .ts/.avi/.mov 文件。" -ForegroundColor Green
                 Pause-Tui
             }
 
@@ -797,7 +797,7 @@ function Start-VideoRemuxTui {
                 Write-Host "使用成功日志：$successLog" -ForegroundColor Cyan
                 Invoke-OriginalCleanup -SuccessLogPath $successLog | Out-Null
                 Write-Host ''
-                Write-Host '删除只针对这份日志里状态为 Success 的原始 TS/AVI；失败和跳过的记录不会删除。' -ForegroundColor Yellow
+                Write-Host '删除只针对这份日志里状态为 Success 的原始 TS/AVI/MOV；失败和跳过的记录不会删除。' -ForegroundColor Yellow
                 $answer = Read-Host '输入 DELETE_ORIGINALS 永久删除这些原始文件'
                 if ($answer -ne 'DELETE_ORIGINALS') {
                     Write-Host '已取消。'

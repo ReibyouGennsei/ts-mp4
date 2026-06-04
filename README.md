@@ -1,9 +1,9 @@
-# TS/AVI 批量转 MP4 工具 - 中文 TUI、FFmpeg、NVIDIA HEVC/NVENC
+# TS/AVI/MOV 批量转 MP4 工具 - 中文 TUI、FFmpeg、NVIDIA HEVC/NVENC
 
-一个 Windows 中文视频转换小工具，用来批量把 `.ts`、`.avi` 转成 `.mp4`。  
+一个 Windows 中文视频转换小工具，用来批量把 `.ts`、`.avi`、`.mov` 转成 `.mp4`。  
 优先使用 FFmpeg 无损换壳，不重新压缩；如果换壳失败，再自动使用 NVIDIA 显卡 `hevc_nvenc` 转为 H.265/HEVC MP4。
 
-适合搜索：TS 转 MP4、AVI 转 MP4、FFmpeg 批量转换、无损换壳、NVIDIA NVENC、CUDA 转码、HEVC、H.265、中文 TUI、Windows 视频转换工具。
+适合搜索：TS 转 MP4、AVI 转 MP4、MOV 转 MP4、FFmpeg 批量转换、无损换壳、NVIDIA NVENC、CUDA 转码、HEVC、H.265、中文 TUI、Windows 视频转换工具。
 
 ## 下载方法
 
@@ -48,22 +48,22 @@
 
 ```text
 [1] 选择视频根目录
-[2] 扫描 .ts 和 .avi 文件
+[2] 扫描 .ts、.avi 和 .mov 文件
 [3] 开始处理为 .mp4（先换壳；失败后用 NVIDIA HEVC 转码）
 [4] 查看最近失败记录
-[5] 预览可删除的原始文件（TS/AVI）
-[6] 删除已成功换壳的原始文件（TS/AVI）
+[5] 预览可删除的原始文件（TS/AVI/MOV）
+[6] 删除已成功换壳的原始文件（TS/AVI/MOV）
 [Q] 退出
 ```
 
 建议流程：
 
 1. 选 `1`，选择存放视频的根目录。
-2. 选 `2`，递归扫描 `.ts` 和 `.avi`。
+2. 选 `2`，递归扫描 `.ts`、`.avi` 和 `.mov`。
 3. 选 `3`，开始转换。
 4. 抽查几个生成的 `.mp4`。
 5. 确认没问题后，选 `5` 预览可删除文件。
-6. 最后选 `6` 删除已成功转换的原始 `.ts` / `.avi`。
+6. 最后选 `6` 删除已成功转换的原始 `.ts` / `.avi` / `.mov`。
 
 ## 转换策略
 
@@ -89,7 +89,7 @@ hevc_nvenc
 
 删除功能只基于成功日志执行：
 
-- 只删除状态为 `Success` 的 `.ts` / `.avi`。
+- 只删除状态为 `Success` 的 `.ts` / `.avi` / `.mov`。
 - 失败记录不会删除。
 - 已跳过记录不会删除。
 - 对应 `.mp4` 不存在或不可读时不会删除。
@@ -116,9 +116,9 @@ convert-logs/
 
 支持。GTX 1070 Ti 属于 NVIDIA Pascal 架构，支持 NVENC HEVC/H.265 编码。脚本使用 FFmpeg 的 `hevc_nvenc`。
 
-### 为什么有些 TS/AVI 不能直接无损换壳？
+### 为什么有些 TS/AVI/MOV 不能直接无损换壳？
 
-MP4 容器对视频、音频、字幕等流格式有兼容性要求。部分 TS/AVI 内部编码或流类型不适合直接封装进 MP4，所以 `-c copy` 可能失败。工具会在失败后尝试 NVIDIA HEVC 转码。
+MP4 容器对视频、音频、字幕等流格式有兼容性要求。部分 TS/AVI/MOV 内部编码或流类型不适合直接封装进 MP4，所以 `-c copy` 可能失败。工具会在失败后尝试 NVIDIA HEVC 转码。
 
 ### 会不会使用 CPU 转码？
 
