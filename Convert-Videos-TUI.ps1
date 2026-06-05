@@ -130,6 +130,49 @@ function New-GpuHevcTranscodeArguments {
     )
 }
 
+function New-GpuH264TranscodeArguments {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$InputPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPath
+    )
+
+    return @(
+        '-hide_banner',
+        '-nostdin',
+        '-y',
+        '-hwaccel',
+        'cuda',
+        '-i',
+        $InputPath,
+        '-map',
+        '0:v:0',
+        '-map',
+        '0:a?',
+        '-c:v',
+        'h264_nvenc',
+        '-preset',
+        'p5',
+        '-rc',
+        'vbr',
+        '-cq',
+        '23',
+        '-b:v',
+        '0',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-movflags',
+        '+faststart',
+        $OutputPath
+    )
+}
+
 function Test-ToolAvailable {
     param(
         [Parameter(Mandatory = $true)]
@@ -146,6 +189,15 @@ function Test-NvidiaHevcEncoderAvailable {
 
     $encoders = @(& ffmpeg -hide_banner -encoders 2>$null)
     return [bool](@($encoders | Where-Object { $_ -match '\bhevc_nvenc\b' }).Count -gt 0)
+}
+
+function Test-NvidiaH264EncoderAvailable {
+    if (-not (Test-ToolAvailable -Name 'ffmpeg')) {
+        return $false
+    }
+
+    $encoders = @(& ffmpeg -hide_banner -encoders 2>$null)
+    return [bool](@($encoders | Where-Object { $_ -match '\bh264_nvenc\b' }).Count -gt 0)
 }
 
 function Select-RootFolder {
@@ -418,6 +470,7 @@ function Invoke-VideoRemuxBatch {
     $total = $Candidates.Count
     $index = 0
     $hevcNvencAvailable = $null
+    $h264NvencAvailable = $null
 
     Add-RunLogLine -Path $runLog -Message "开始换壳，总数：$total"
     Write-Host "运行日志：$runLog" -ForegroundColor Cyan
@@ -466,6 +519,8 @@ function Invoke-VideoRemuxBatch {
             $remuxMessage = "ffmpeg exited with code $exitCode."
         }
 
+        $hevcMessage = ''
+
         if ($null -eq $hevcNvencAvailable) {
             Write-Host '换壳失败，正在检查 NVIDIA HEVC 编码器 hevc_nvenc……' -ForegroundColor Yellow
             Add-RunLogLine -Path $runLog -Message '换壳失败，检查 hevc_nvenc。'
@@ -497,10 +552,47 @@ function Invoke-VideoRemuxBatch {
                 $transcodeMessage = "ffmpeg hevc_nvenc exited with code $($transcodeResult.ExitCode)."
             }
 
-            $message = "换壳失败：$remuxMessage；GPU HEVC 转码失败：$transcodeMessage"
+            $hevcMessage = "GPU HEVC 转码失败：$transcodeMessage"
         }
         else {
-            $message = "换壳失败：$remuxMessage；未检测到 hevc_nvenc，按要求不使用 CPU 视频转码。"
+            $hevcMessage = '未检测到 hevc_nvenc。'
+        }
+
+        if ($null -eq $h264NvencAvailable) {
+            Write-Host '正在检查 NVIDIA H.264 编码器 h264_nvenc……' -ForegroundColor Yellow
+            Add-RunLogLine -Path $runLog -Message '检查 h264_nvenc。'
+            $h264NvencAvailable = Test-NvidiaH264EncoderAvailable
+        }
+
+        if ($h264NvencAvailable) {
+            Write-Host '改用 NVIDIA H.264 转码（h264_nvenc）。' -ForegroundColor Yellow
+            Add-RunLogLine -Path $runLog -Message "开始 NVIDIA H.264 转码 [$index / $total] $source"
+
+            $h264Arguments = New-GpuH264TranscodeArguments -InputPath $source -OutputPath $output
+            $h264Result = Invoke-FfmpegWithHeartbeat -Arguments $h264Arguments -RunLog $runLog -OutputPath $output
+
+            if ($h264Result.ExitCode -eq 0 -and (Test-Path -LiteralPath $output -PathType Leaf)) {
+                $record = New-RemuxLogRecord -Status 'Success' -Source $source -Output $output -Message '换壳/HEVC 失败后已使用 NVIDIA H.264 NVENC 转码。'
+                $allRecords.Add($record) | Out-Null
+                $successRecords.Add($record) | Out-Null
+                Write-Host "GPU H.264 转码完成：用时 $($h264Result.Elapsed.ToString('hh\:mm\:ss'))" -ForegroundColor Green
+                Add-RunLogLine -Path $runLog -Message "GPU H.264 转码完成 [$index / $total] 用时 $($h264Result.Elapsed.ToString('hh\:mm\:ss'))"
+                continue
+            }
+
+            if (Test-Path -LiteralPath $output -PathType Leaf) {
+                Remove-Item -LiteralPath $output -Force
+            }
+
+            $h264Message = Format-ProcessMessage -Lines @($h264Result.Output)
+            if ([string]::IsNullOrWhiteSpace($h264Message)) {
+                $h264Message = "ffmpeg h264_nvenc exited with code $($h264Result.ExitCode)."
+            }
+
+            $message = "换壳失败：$remuxMessage；$hevcMessage；GPU H.264 转码失败：$h264Message"
+        }
+        else {
+            $message = "换壳失败：$remuxMessage；$hevcMessage；未检测到 h264_nvenc，按要求不使用 CPU 视频转码。"
         }
 
         $record = New-RemuxLogRecord -Status 'Failed' -Source $source -Output $output -Message $message
@@ -613,9 +705,449 @@ function Invoke-OriginalCleanup {
     return [pscustomobject]@{ Count = $candidates.Count; Deleted = $deleted }
 }
 
+function Get-Mp4Candidates {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Root
+    )
+
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
+        throw "根目录不存在：$Root"
+    }
+
+    return @(
+        Get-ChildItem -LiteralPath $Root -Recurse -File -Filter '*.mp4' |
+            Sort-Object FullName
+    )
+}
+
+function Get-FixedMp4OutputPath {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$InputPath
+    )
+
+    $directory = [System.IO.Path]::GetDirectoryName($InputPath)
+    $baseName = [System.IO.Path]::GetFileNameWithoutExtension($InputPath)
+    return (Join-Path $directory ($baseName + '.fixed.mp4'))
+}
+
+function New-Mp4RepairCopyArguments {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$InputPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPath
+    )
+
+    return @(
+        '-hide_banner',
+        '-nostdin',
+        '-y',
+        '-err_detect',
+        'ignore_err',
+        '-fflags',
+        '+genpts',
+        '-i',
+        $InputPath,
+        '-map',
+        '0',
+        '-c',
+        'copy',
+        '-movflags',
+        '+faststart',
+        $OutputPath
+    )
+}
+
+function New-Mp4ValidationRecord {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Status,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Source,
+
+        [string]$Message = ''
+    )
+
+    return [pscustomobject]@{
+        Time    = (Get-Date).ToString('s')
+        Status  = $Status
+        Source  = $Source
+        Message = $Message
+    }
+}
+
+function Export-ValidationRecords {
+    param(
+        [AllowEmptyCollection()]
+        [Parameter(Mandatory = $true)]
+        [object[]]$Records,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    if ($Records.Count -eq 0) {
+        'Time,Status,Source,Message' | Set-Content -LiteralPath $Path -Encoding UTF8
+        return
+    }
+
+    $Records | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8
+}
+
+function Test-Mp4Health {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return (New-Mp4ValidationRecord -Status 'FAIL' -Source $Path -Message '文件不存在。')
+    }
+
+    if (-not (Test-ToolAvailable -Name 'ffprobe') -or -not (Test-ToolAvailable -Name 'ffmpeg')) {
+        return (New-Mp4ValidationRecord -Status 'FAIL' -Source $Path -Message '没有找到 ffprobe 或 ffmpeg。')
+    }
+
+    $issues = New-Object System.Collections.Generic.List[string]
+    $status = 'OK'
+    $probeJson = @(& ffprobe -v error -show_entries format=duration:stream=index,codec_type,start_time,duration -of json $Path 2>&1)
+
+    if ($LASTEXITCODE -ne 0) {
+        return (New-Mp4ValidationRecord -Status 'FAIL' -Source $Path -Message "ffprobe 打不开：$(Format-ProcessMessage -Lines $probeJson)")
+    }
+
+    try {
+        $probe = ($probeJson -join "`n") | ConvertFrom-Json
+    }
+    catch {
+        return (New-Mp4ValidationRecord -Status 'FAIL' -Source $Path -Message "ffprobe 输出无法解析：$($_.Exception.Message)")
+    }
+
+    $streams = @($probe.streams)
+    $video = @($streams | Where-Object { $_.codec_type -eq 'video' } | Select-Object -First 1)
+    $audio = @($streams | Where-Object { $_.codec_type -eq 'audio' } | Select-Object -First 1)
+
+    if ($video.Count -eq 0) {
+        return (New-Mp4ValidationRecord -Status 'FAIL' -Source $Path -Message '没有视频流。')
+    }
+
+    $duration = 0.0
+    if ($probe.format -and $probe.format.duration) {
+        [double]::TryParse([string]$probe.format.duration, [ref]$duration) | Out-Null
+    }
+
+    if ($duration -le 0) {
+        $status = 'WARN'
+        $issues.Add('没有有效总时长。') | Out-Null
+    }
+
+    $decodeOutput = @(& ffmpeg -v warning -nostdin -i $Path -t 3 -map 0:v:0 -f null - 2>&1)
+    if ($LASTEXITCODE -ne 0) {
+        return (New-Mp4ValidationRecord -Status 'FAIL' -Source $Path -Message "开头解码失败：$(Format-ProcessMessage -Lines $decodeOutput)")
+    }
+
+    if ($duration -gt 6) {
+        foreach ($ratio in @(0.1, 0.5, 0.9)) {
+            $seek = [Math]::Max(0, [Math]::Floor($duration * $ratio))
+            $seekOutput = @(& ffmpeg -v warning -nostdin -ss $seek -i $Path -t 1 -map 0:v:0 -f null - 2>&1)
+            if ($LASTEXITCODE -ne 0) {
+                $status = 'WARN'
+                $issues.Add("快进到 $([int]($ratio * 100))% 位置解码失败。") | Out-Null
+            }
+        }
+    }
+
+    if ($audio.Count -gt 0) {
+        $videoStart = 0.0
+        $audioStart = 0.0
+        $videoDuration = 0.0
+        $audioDuration = 0.0
+        [double]::TryParse([string]$video[0].start_time, [ref]$videoStart) | Out-Null
+        [double]::TryParse([string]$audio[0].start_time, [ref]$audioStart) | Out-Null
+        [double]::TryParse([string]$video[0].duration, [ref]$videoDuration) | Out-Null
+        [double]::TryParse([string]$audio[0].duration, [ref]$audioDuration) | Out-Null
+
+        if ([Math]::Abs($videoStart - $audioStart) -gt 1.0) {
+            $status = 'WARN'
+            $issues.Add("音视频起始时间相差超过 1 秒。") | Out-Null
+        }
+
+        if ($videoDuration -gt 0 -and $audioDuration -gt 0 -and [Math]::Abs($videoDuration - $audioDuration) -gt 1.0) {
+            $status = 'WARN'
+            $issues.Add("音视频时长相差超过 1 秒。") | Out-Null
+        }
+    }
+
+    $message = '基本正常。'
+    if ($issues.Count -gt 0) {
+        $message = ($issues.ToArray() -join ' ')
+    }
+
+    return (New-Mp4ValidationRecord -Status $status -Source $Path -Message $message)
+}
+
+function Invoke-Mp4ValidationBatch {
+    param(
+        [Parameter(Mandatory = $true)]
+        [object[]]$Candidates
+    )
+
+    $logDirectory = Get-LogDirectory
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $validationLog = Join-Path $logDirectory "validation-$stamp.csv"
+    $records = New-Object System.Collections.Generic.List[object]
+    $total = $Candidates.Count
+    $index = 0
+
+    foreach ($candidate in $Candidates) {
+        $index++
+        Write-Host ''
+        Write-Host "正在检测 MP4 [$index / $total]" -ForegroundColor Cyan
+        Write-Host "当前文件：$($candidate.FullName)"
+        $record = Test-Mp4Health -Path $candidate.FullName
+        $records.Add($record) | Out-Null
+        Write-Host "$($record.Status)：$($record.Message)"
+    }
+
+    Export-ValidationRecords -Records $records.ToArray() -Path $validationLog
+
+    return [pscustomobject]@{
+        Total         = $total
+        OK            = @($records | Where-Object { $_.Status -eq 'OK' }).Count
+        Warn          = @($records | Where-Object { $_.Status -eq 'WARN' }).Count
+        Fail          = @($records | Where-Object { $_.Status -eq 'FAIL' }).Count
+        ValidationLog = $validationLog
+    }
+}
+
+function Export-RepairRecords {
+    param(
+        [AllowEmptyCollection()]
+        [Parameter(Mandatory = $true)]
+        [object[]]$Records,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    if ($Records.Count -eq 0) {
+        'Time,Status,Source,Output,Message' | Set-Content -LiteralPath $Path -Encoding UTF8
+        return
+    }
+
+    $Records | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8
+}
+
+function New-RepairRecord {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Status,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Source,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Output,
+
+        [string]$Message = ''
+    )
+
+    return [pscustomobject]@{
+        Time    = (Get-Date).ToString('s')
+        Status  = $Status
+        Source  = $Source
+        Output  = $Output
+        Message = $Message
+    }
+}
+
+function Invoke-Mp4RepairBatch {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ValidationLogPath
+    )
+
+    if (-not (Test-Path -LiteralPath $ValidationLogPath -PathType Leaf)) {
+        throw "检测日志不存在：$ValidationLogPath"
+    }
+
+    if (-not (Test-ToolAvailable -Name 'ffmpeg')) {
+        throw '没有在 PATH 中找到 ffmpeg。'
+    }
+
+    $records = @(Import-Csv -LiteralPath $ValidationLogPath | Where-Object { $_.Status -ne 'OK' })
+    $logDirectory = Get-LogDirectory
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $repairLog = Join-Path $logDirectory "repair-$stamp.csv"
+    $runLog = Join-Path $logDirectory "repair-run-$stamp.log"
+    $repairRecords = New-Object System.Collections.Generic.List[object]
+    $hevcNvencAvailable = $null
+    $h264NvencAvailable = $null
+    $total = $records.Count
+    $index = 0
+
+    foreach ($record in $records) {
+        $index++
+        $source = $record.Source
+        $output = Get-FixedMp4OutputPath -InputPath $source
+
+        Write-Host ''
+        Write-Host "正在修复 MP4 [$index / $total]" -ForegroundColor Cyan
+        Write-Host "原文件：$source"
+        Write-Host "修复输出：$output"
+
+        if (Test-Path -LiteralPath $output -PathType Leaf) {
+            $repairRecords.Add((New-RepairRecord -Status 'SkippedExists' -Source $source -Output $output -Message '修复输出已存在。')) | Out-Null
+            continue
+        }
+
+        $copyResult = Invoke-FfmpegWithHeartbeat -Arguments (New-Mp4RepairCopyArguments -InputPath $source -OutputPath $output) -RunLog $runLog -OutputPath $output
+        if ($copyResult.ExitCode -eq 0 -and (Test-Path -LiteralPath $output -PathType Leaf)) {
+            $repairRecords.Add((New-RepairRecord -Status 'Success' -Source $source -Output $output -Message '已重新封装修复。')) | Out-Null
+            continue
+        }
+
+        if (Test-Path -LiteralPath $output -PathType Leaf) {
+            Remove-Item -LiteralPath $output -Force
+        }
+
+        if ($null -eq $hevcNvencAvailable) {
+            $hevcNvencAvailable = Test-NvidiaHevcEncoderAvailable
+        }
+
+        if ($hevcNvencAvailable) {
+            $hevcResult = Invoke-FfmpegWithHeartbeat -Arguments (New-GpuHevcTranscodeArguments -InputPath $source -OutputPath $output) -RunLog $runLog -OutputPath $output
+            if ($hevcResult.ExitCode -eq 0 -and (Test-Path -LiteralPath $output -PathType Leaf)) {
+                $repairRecords.Add((New-RepairRecord -Status 'Success' -Source $source -Output $output -Message '重新封装失败后已用 NVIDIA HEVC NVENC 修复。')) | Out-Null
+                continue
+            }
+
+            if (Test-Path -LiteralPath $output -PathType Leaf) {
+                Remove-Item -LiteralPath $output -Force
+            }
+        }
+
+        if ($null -eq $h264NvencAvailable) {
+            $h264NvencAvailable = Test-NvidiaH264EncoderAvailable
+        }
+
+        if ($h264NvencAvailable) {
+            $h264Result = Invoke-FfmpegWithHeartbeat -Arguments (New-GpuH264TranscodeArguments -InputPath $source -OutputPath $output) -RunLog $runLog -OutputPath $output
+            if ($h264Result.ExitCode -eq 0 -and (Test-Path -LiteralPath $output -PathType Leaf)) {
+                $repairRecords.Add((New-RepairRecord -Status 'Success' -Source $source -Output $output -Message 'HEVC 修复失败后已用 NVIDIA H.264 NVENC 修复。')) | Out-Null
+                continue
+            }
+
+            if (Test-Path -LiteralPath $output -PathType Leaf) {
+                Remove-Item -LiteralPath $output -Force
+            }
+        }
+
+        $repairRecords.Add((New-RepairRecord -Status 'Failed' -Source $source -Output $output -Message '重新封装、HEVC、H.264 均修复失败。')) | Out-Null
+    }
+
+    Export-RepairRecords -Records $repairRecords.ToArray() -Path $repairLog
+
+    return [pscustomobject]@{
+        Total     = $total
+        Success   = @($repairRecords | Where-Object { $_.Status -eq 'Success' }).Count
+        Failed    = @($repairRecords | Where-Object { $_.Status -eq 'Failed' }).Count
+        Skipped   = @($repairRecords | Where-Object { $_.Status -eq 'SkippedExists' }).Count
+        RepairLog = $repairLog
+        RunLog    = $runLog
+    }
+}
+
+function Get-RepairedMp4CleanupCandidates {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RepairLogPath,
+
+        [switch]$VerifyMp4
+    )
+
+    if (-not (Test-Path -LiteralPath $RepairLogPath -PathType Leaf)) {
+        throw "修复日志不存在：$RepairLogPath"
+    }
+
+    $records = @(Import-Csv -LiteralPath $RepairLogPath)
+    $candidates = New-Object System.Collections.Generic.List[object]
+
+    foreach ($record in $records) {
+        if ($record.Status -ne 'Success') {
+            continue
+        }
+
+        if (-not (Test-Path -LiteralPath $record.Source -PathType Leaf)) {
+            continue
+        }
+
+        if (-not (Test-Path -LiteralPath $record.Output -PathType Leaf)) {
+            continue
+        }
+
+        if ($VerifyMp4 -and -not (Test-Mp4Readable -Path $record.Output)) {
+            continue
+        }
+
+        $candidates.Add($record) | Out-Null
+    }
+
+    return $candidates.ToArray()
+}
+
+function Invoke-RepairedMp4Cleanup {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RepairLogPath,
+
+        [switch]$Delete
+    )
+
+    if ($Delete -and -not (Test-ToolAvailable -Name 'ffprobe')) {
+        throw '没有在 PATH 中找到 ffprobe。删除原 MP4 前需要检查 fixed MP4 是否可读。'
+    }
+
+    $candidates = @(Get-RepairedMp4CleanupCandidates -RepairLogPath $RepairLogPath -VerifyMp4:$Delete)
+
+    if ($candidates.Count -eq 0) {
+        Write-Host '没有可删除的已修复原 MP4。' -ForegroundColor Yellow
+        return [pscustomobject]@{ Count = 0; Deleted = 0 }
+    }
+
+    Write-Host ''
+    Write-Host "可删除的已修复原 MP4：$($candidates.Count) 个" -ForegroundColor Cyan
+    $candidates | Select-Object -First 20 | ForEach-Object {
+        Write-Host "  $($_.Source)"
+    }
+
+    if ($candidates.Count -gt 20) {
+        Write-Host "  ……还有 $($candidates.Count - 20) 个"
+    }
+
+    if (-not $Delete) {
+        return [pscustomobject]@{ Count = $candidates.Count; Deleted = 0 }
+    }
+
+    $deleted = 0
+    foreach ($candidate in $candidates) {
+        Remove-Item -LiteralPath $candidate.Source -Force
+        $deleted++
+    }
+
+    return [pscustomobject]@{ Count = $candidates.Count; Deleted = $deleted }
+}
+
 function Pause-Tui {
     Write-Host ''
-    Read-Host '按回车继续' | Out-Null
+    Write-Host '按 ESC 返回菜单' -ForegroundColor DarkGray
+    do {
+        $key = [Console]::ReadKey($true)
+    } until ($key.Key -eq [ConsoleKey]::Escape)
 }
 
 function Show-TuiHeader {
@@ -634,6 +1166,14 @@ function Show-TuiHeader {
         Write-Host "最近成功日志：$($State.LastSuccessLog)"
     }
 
+    if ($State.LastValidationLog) {
+        Write-Host "最近检测日志：$($State.LastValidationLog)"
+    }
+
+    if ($State.LastRepairLog) {
+        Write-Host "最近修复日志：$($State.LastRepairLog)"
+    }
+
     Write-Host ''
     Write-Host '[1] 选择视频根目录'
     Write-Host '[2] 扫描 .ts、.avi 和 .mov 文件'
@@ -641,6 +1181,9 @@ function Show-TuiHeader {
     Write-Host '[4] 查看最近失败记录'
     Write-Host '[5] 预览可删除的原始文件（TS/AVI/MOV）'
     Write-Host '[6] 删除已成功换壳的原始文件（TS/AVI/MOV）'
+    Write-Host '[7] 检测所有 MP4'
+    Write-Host '[8] 修复检测有问题的 MP4'
+    Write-Host '[9] 删除已成功修复的原 MP4'
     Write-Host '[Q] 退出'
     Write-Host ''
 }
@@ -689,6 +1232,8 @@ function Start-VideoRemuxTui {
         LastAllLog     = $null
         LastSuccessLog = $null
         LastFailedLog  = $null
+        LastValidationLog = $null
+        LastRepairLog  = $null
     }
 
     while ($true) {
@@ -807,6 +1352,84 @@ function Start-VideoRemuxTui {
 
                 $cleanup = Invoke-OriginalCleanup -SuccessLogPath $successLog -Delete
                 Write-Host "已删除 $($cleanup.Deleted) 个原始文件。" -ForegroundColor Green
+                Pause-Tui
+            }
+
+            '7' {
+                Write-Host '正在递归扫描所有 .mp4 文件，请稍等……' -ForegroundColor Cyan
+                $mp4Candidates = @(Get-Mp4Candidates -Root $state.Root)
+
+                if ($mp4Candidates.Count -eq 0) {
+                    Write-Host '没有找到 .mp4 文件。' -ForegroundColor Yellow
+                    Pause-Tui
+                    continue
+                }
+
+                $summary = Invoke-Mp4ValidationBatch -Candidates $mp4Candidates
+                $state.LastValidationLog = $summary.ValidationLog
+
+                Write-Host ''
+                Write-Host "检测完成。OK：$($summary.OK)，WARN：$($summary.Warn)，FAIL：$($summary.Fail)。" -ForegroundColor Green
+                Write-Host "检测日志：$($summary.ValidationLog)"
+                Pause-Tui
+            }
+
+            '8' {
+                $validationLog = $state.LastValidationLog
+                if ([string]::IsNullOrWhiteSpace($validationLog)) {
+                    $validationLog = Get-LatestLogPath -Pattern 'validation-*.csv'
+                }
+
+                if ([string]::IsNullOrWhiteSpace($validationLog)) {
+                    Write-Host '还没有检测日志。请先选择 [7] 检测所有 MP4。' -ForegroundColor Yellow
+                    Pause-Tui
+                    continue
+                }
+
+                Write-Host "使用检测日志：$validationLog" -ForegroundColor Cyan
+                Write-Host '修复会生成 .fixed.mp4，不会覆盖原文件。' -ForegroundColor Yellow
+                $answer = Read-Host '输入 REPAIR_MP4 开始修复 WARN/FAIL 文件'
+                if ($answer -ne 'REPAIR_MP4') {
+                    Write-Host '已取消。'
+                    Pause-Tui
+                    continue
+                }
+
+                $summary = Invoke-Mp4RepairBatch -ValidationLogPath $validationLog
+                $state.LastRepairLog = $summary.RepairLog
+
+                Write-Host ''
+                Write-Host "修复完成。成功：$($summary.Success)，失败：$($summary.Failed)，跳过：$($summary.Skipped)。" -ForegroundColor Green
+                Write-Host "修复日志：$($summary.RepairLog)"
+                Write-Host "运行日志：$($summary.RunLog)"
+                Pause-Tui
+            }
+
+            '9' {
+                $repairLog = $state.LastRepairLog
+                if ([string]::IsNullOrWhiteSpace($repairLog)) {
+                    $repairLog = Get-LatestLogPath -Pattern 'repair-*.csv'
+                }
+
+                if ([string]::IsNullOrWhiteSpace($repairLog)) {
+                    Write-Host '还没有修复日志。' -ForegroundColor Yellow
+                    Pause-Tui
+                    continue
+                }
+
+                Write-Host "使用修复日志：$repairLog" -ForegroundColor Cyan
+                Invoke-RepairedMp4Cleanup -RepairLogPath $repairLog | Out-Null
+                Write-Host ''
+                Write-Host '删除只针对修复日志中状态为 Success，且 .fixed.mp4 可读的原 MP4。' -ForegroundColor Yellow
+                $answer = Read-Host '输入 DELETE_REPAIRED_ORIGINALS 永久删除这些原 MP4'
+                if ($answer -ne 'DELETE_REPAIRED_ORIGINALS') {
+                    Write-Host '已取消。'
+                    Pause-Tui
+                    continue
+                }
+
+                $cleanup = Invoke-RepairedMp4Cleanup -RepairLogPath $repairLog -Delete
+                Write-Host "已删除 $($cleanup.Deleted) 个原 MP4。" -ForegroundColor Green
                 Pause-Tui
             }
 
