@@ -3,6 +3,7 @@
 )
 
 $ErrorActionPreference = 'Stop'
+$Script:VideoTuiScriptPath = $PSCommandPath
 
 try {
     [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -780,6 +781,32 @@ function New-Mp4ValidationRecord {
     }
 }
 
+function Invoke-NativeCapture {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+
+        [Parameter(Mandatory = $true)]
+        [string[]]$Arguments
+    )
+
+    $oldPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+
+    try {
+        $output = @(& $FilePath @Arguments 2>&1 | ForEach-Object { $_.ToString() })
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $oldPreference
+    }
+
+    return [pscustomobject]@{
+        ExitCode = $exitCode
+        Output   = $output
+    }
+}
+
 function Export-ValidationRecords {
     param(
         [AllowEmptyCollection()]
@@ -814,9 +841,10 @@ function Test-Mp4Health {
 
     $issues = New-Object System.Collections.Generic.List[string]
     $status = 'OK'
-    $probeJson = @(& ffprobe -v error -show_entries format=duration:stream=index,codec_type,start_time,duration -of json $Path 2>&1)
+    $probeResult = Invoke-NativeCapture -FilePath 'ffprobe' -Arguments @('-v', 'error', '-show_entries', 'format=duration:stream=index,codec_type,start_time,duration', '-of', 'json', $Path)
+    $probeJson = @($probeResult.Output)
 
-    if ($LASTEXITCODE -ne 0) {
+    if ($probeResult.ExitCode -ne 0) {
         return (New-Mp4ValidationRecord -Status 'FAIL' -Source $Path -Message "ffprobe 打不开：$(Format-ProcessMessage -Lines $probeJson)")
     }
 
@@ -845,18 +873,27 @@ function Test-Mp4Health {
         $issues.Add('没有有效总时长。') | Out-Null
     }
 
-    $decodeOutput = @(& ffmpeg -v warning -nostdin -i $Path -t 3 -map 0:v:0 -f null - 2>&1)
-    if ($LASTEXITCODE -ne 0) {
-        return (New-Mp4ValidationRecord -Status 'FAIL' -Source $Path -Message "开头解码失败：$(Format-ProcessMessage -Lines $decodeOutput)")
+    $decodeResult = Invoke-NativeCapture -FilePath 'ffmpeg' -Arguments @('-v', 'warning', '-nostdin', '-i', $Path, '-t', '3', '-map', '0:v:0', '-f', 'null', '-')
+    if ($decodeResult.ExitCode -ne 0) {
+        return (New-Mp4ValidationRecord -Status 'FAIL' -Source $Path -Message "开头解码失败：$(Format-ProcessMessage -Lines $decodeResult.Output)")
+    }
+
+    if ((@($decodeResult.Output) -join ' ') -match 'non monoton|DTS|PTS|timestamp') {
+        $status = 'WARN'
+        $issues.Add('解码时出现时间戳/DTS/PTS 警告。') | Out-Null
     }
 
     if ($duration -gt 6) {
         foreach ($ratio in @(0.1, 0.5, 0.9)) {
             $seek = [Math]::Max(0, [Math]::Floor($duration * $ratio))
-            $seekOutput = @(& ffmpeg -v warning -nostdin -ss $seek -i $Path -t 1 -map 0:v:0 -f null - 2>&1)
-            if ($LASTEXITCODE -ne 0) {
+            $seekResult = Invoke-NativeCapture -FilePath 'ffmpeg' -Arguments @('-v', 'warning', '-nostdin', '-ss', ([string]$seek), '-i', $Path, '-t', '1', '-map', '0:v:0', '-f', 'null', '-')
+            if ($seekResult.ExitCode -ne 0) {
                 $status = 'WARN'
                 $issues.Add("快进到 $([int]($ratio * 100))% 位置解码失败。") | Out-Null
+            }
+            elseif ((@($seekResult.Output) -join ' ') -match 'non monoton|DTS|PTS|timestamp') {
+                $status = 'WARN'
+                $issues.Add("快进到 $([int]($ratio * 100))% 位置出现时间戳警告。") | Out-Null
             }
         }
     }
@@ -893,7 +930,10 @@ function Test-Mp4Health {
 function Invoke-Mp4ValidationBatch {
     param(
         [Parameter(Mandatory = $true)]
-        [object[]]$Candidates
+        [object[]]$Candidates,
+
+        [ValidateRange(1, 16)]
+        [int]$ThrottleLimit = 4
     )
 
     $logDirectory = Get-LogDirectory
@@ -901,25 +941,84 @@ function Invoke-Mp4ValidationBatch {
     $validationLog = Join-Path $logDirectory "validation-$stamp.csv"
     $records = New-Object System.Collections.Generic.List[object]
     $total = $Candidates.Count
-    $index = 0
+    $started = 0
+    $completed = 0
+    $ok = 0
+    $warn = 0
+    $fail = 0
+    $jobs = @()
+    $scriptPath = $Script:VideoTuiScriptPath
 
-    foreach ($candidate in $Candidates) {
-        $index++
-        Write-Host ''
-        Write-Host "正在检测 MP4 [$index / $total]" -ForegroundColor Cyan
-        Write-Host "当前文件：$($candidate.FullName)"
-        $record = Test-Mp4Health -Path $candidate.FullName
-        $records.Add($record) | Out-Null
-        Write-Host "$($record.Status)：$($record.Message)"
+    if ([string]::IsNullOrWhiteSpace($scriptPath) -or -not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+        throw '无法定位当前脚本路径，不能启动并行检测任务。'
     }
+
+    Write-Host "MP4 检测并行数：$ThrottleLimit" -ForegroundColor Cyan
+
+    while ($completed -lt $total) {
+        while ($started -lt $total -and $jobs.Count -lt $ThrottleLimit) {
+            $candidate = $Candidates[$started]
+            $started++
+
+            Write-Host "启动检测 [$started / $total]：$($candidate.FullName)" -ForegroundColor DarkGray
+
+            $job = Start-Job -ScriptBlock {
+                param($ScriptPath, $Path)
+                . $ScriptPath
+                Test-Mp4Health -Path $Path
+            } -ArgumentList $scriptPath, $candidate.FullName
+
+            $job | Add-Member -NotePropertyName SourcePath -NotePropertyValue $candidate.FullName
+            $jobs = @($jobs + $job)
+        }
+
+        $doneJobs = @(Wait-Job -Job $jobs -Any -Timeout 1)
+        if ($doneJobs.Count -eq 0) {
+            Write-Progress -Activity '正在并行检测 MP4' -Status "已完成 $completed / $total" -PercentComplete (($completed / [Math]::Max($total, 1)) * 100)
+            continue
+        }
+
+        foreach ($doneJob in $doneJobs) {
+            try {
+                $jobRecords = @(Receive-Job -Job $doneJob -ErrorAction Stop)
+            }
+            catch {
+                $jobRecords = @((New-Mp4ValidationRecord -Status 'FAIL' -Source $doneJob.SourcePath -Message "检测任务失败：$($_.Exception.Message)"))
+            }
+
+            if ($jobRecords.Count -eq 0) {
+                $jobRecords = @((New-Mp4ValidationRecord -Status 'FAIL' -Source $doneJob.SourcePath -Message '检测任务没有返回结果。'))
+            }
+
+            foreach ($record in $jobRecords) {
+                $records.Add($record) | Out-Null
+                switch ($record.Status) {
+                    'OK' { $ok++ }
+                    'WARN' { $warn++ }
+                    default { $fail++ }
+                }
+
+                $completed++
+                Write-Host "完成 [$completed / $total] $($record.Status)：$($record.Source)"
+                Write-Host "  $($record.Message)"
+            }
+
+            Remove-Job -Job $doneJob -Force
+            $jobs = @($jobs | Where-Object { $_.Id -ne $doneJob.Id })
+
+            Write-Progress -Activity '正在并行检测 MP4' -Status "已完成 $completed / $total，OK $ok，WARN $warn，FAIL $fail" -PercentComplete (($completed / [Math]::Max($total, 1)) * 100)
+        }
+    }
+
+    Write-Progress -Activity '正在并行检测 MP4' -Completed
 
     Export-ValidationRecords -Records $records.ToArray() -Path $validationLog
 
     return [pscustomobject]@{
         Total         = $total
-        OK            = @($records | Where-Object { $_.Status -eq 'OK' }).Count
-        Warn          = @($records | Where-Object { $_.Status -eq 'WARN' }).Count
-        Fail          = @($records | Where-Object { $_.Status -eq 'FAIL' }).Count
+        OK            = $ok
+        Warn          = $warn
+        Fail          = $fail
         ValidationLog = $validationLog
     }
 }
@@ -1161,6 +1260,7 @@ function Show-TuiHeader {
     Write-Host '================'
     Write-Host "根目录：$($State.Root)"
     Write-Host "已扫描文件：$($State.Candidates.Count)"
+    Write-Host "MP4 检测并行数：$($State.ValidationParallelism)"
 
     if ($State.LastSuccessLog) {
         Write-Host "最近成功日志：$($State.LastSuccessLog)"
@@ -1184,6 +1284,7 @@ function Show-TuiHeader {
     Write-Host '[7] 检测所有 MP4'
     Write-Host '[8] 修复检测有问题的 MP4'
     Write-Host '[9] 删除已成功修复的原 MP4'
+    Write-Host '[S] 设置 MP4 检测并行数'
     Write-Host '[Q] 退出'
     Write-Host ''
 }
@@ -1234,6 +1335,7 @@ function Start-VideoRemuxTui {
         LastFailedLog  = $null
         LastValidationLog = $null
         LastRepairLog  = $null
+        ValidationParallelism = 4
     }
 
     while ($true) {
@@ -1365,7 +1467,7 @@ function Start-VideoRemuxTui {
                     continue
                 }
 
-                $summary = Invoke-Mp4ValidationBatch -Candidates $mp4Candidates
+                $summary = Invoke-Mp4ValidationBatch -Candidates $mp4Candidates -ThrottleLimit $state.ValidationParallelism
                 $state.LastValidationLog = $summary.ValidationLog
 
                 Write-Host ''
@@ -1430,6 +1532,21 @@ function Start-VideoRemuxTui {
 
                 $cleanup = Invoke-RepairedMp4Cleanup -RepairLogPath $repairLog -Delete
                 Write-Host "已删除 $($cleanup.Deleted) 个原 MP4。" -ForegroundColor Green
+                Pause-Tui
+            }
+
+            'S' {
+                $value = Read-Host '请输入 MP4 检测并行数（1-16，推荐 4）'
+                $parallelism = 0
+
+                if (-not [int]::TryParse($value, [ref]$parallelism) -or $parallelism -lt 1 -or $parallelism -gt 16) {
+                    Write-Host '输入无效，请输入 1 到 16 之间的数字。' -ForegroundColor Yellow
+                    Pause-Tui
+                    continue
+                }
+
+                $state.ValidationParallelism = $parallelism
+                Write-Host "MP4 检测并行数已设置为：$parallelism" -ForegroundColor Green
                 Pause-Tui
             }
 
